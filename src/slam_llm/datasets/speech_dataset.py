@@ -12,7 +12,21 @@ import torchaudio
 from torch.utils.data import Dataset
 import whisper
 from slam_llm.utils.compute_utils import calculate_output_length_1d
+import random
+import textgrid
 
+
+def parse_textgrid(textgrid_path):
+    tg = textgrid.TextGrid.fromFile(textgrid_path)
+    words = tg.getFirst('words')
+    
+    # 找到最后一个非空的interval作为EOU
+    eou = max(interval.maxTime for interval in words if interval.mark.strip())
+    
+    # 收集所有非空的词和它们的时间间隔
+    word_intervals = [(interval.mark, interval) for interval in words if interval.mark.strip()]
+    
+    return eou, word_intervals
 
 class SpeechDatasetJsonl(torch.utils.data.Dataset):
     
@@ -88,10 +102,23 @@ class SpeechDatasetJsonl(torch.utils.data.Dataset):
         data_dict = self.data_list[index]
         key = data_dict.get("key", None)
         pieces = data_dict.get("pieces", [])
+
+        # add textgrid for predictive ASR
+        textgrid_path = data_dict.get("textgrid", None)
+        eou, word_intervals = parse_textgrid(textgrid_path)
+        mask_duration = random.randint(0, 500) # random select mask duration from 0 to 500ms
         
         def load_audio(audio_path):
             audio_raw = whisper.load_audio(audio_path)
             audio_mel = None
+
+            if mask_duration > 0:
+                mask_samples = max(int((eou - mask_duration / 1000) * 16000), 0)
+                # print("Audio samples before masking:", audio_raw[-10:], flush=True)  # 打印最后 10 个音频样本
+                audio_raw[mask_samples:] = 0
+                # print(f"Masking from sample {mask_samples} (corresponding to {mask_duration} ms) from the audio.", flush=True)
+                # print("Audio samples after masking:", audio_raw[-10:], flush=True)  # 打印最后 10 个音频样本
+
             if self.input_type == "raw":
                 audio_raw = torch.from_numpy(audio_raw)
                 if self.normalize:
