@@ -226,7 +226,20 @@ def setup_encoder_projector(train_config, model_config, **kwargs):
         encoder_projector = EncoderProjectorQFormer(model_config)
     else:
         return None
+    
+    # load projector from pretrain add by JieZheng 20241231
+    if model_config.projector_from_pretrain is not None:
+        logger.info(f"loading projector from pretrain: {model_config.projector_from_pretrain}")
+        state_dict = torch.load(model_config.projector_from_pretrain)
+        filtered_state_dict = {
+            k.replace('encoder_projector.', ''): v 
+            for k, v in state_dict.items() 
+            if k.startswith('encoder_projector')
+        }
+        encoder_projector.load_state_dict(filtered_state_dict)
+
     print_module_size(encoder_projector, model_config.encoder_projector, int(os.environ["RANK"]) if train_config.enable_fsdp or train_config.enable_ddp else 0)
+
     return encoder_projector
 
 
@@ -322,16 +335,19 @@ class slam_model(nn.Module):
             if self.model_config.encoder_name == "wavlm":
                 encoder_outs = self.encoder.extract_features(audio, 1 - audio_mask) #(FIX:MZY): 1-audio_mask is needed for wavlm as the padding mask
             if self.model_config.encoder_name == "hubert":
-                if self.encoder.__class__.__name__.startswith('Wav2Vec2'):
-                    results = self.encoder.extract_features(source = audio, padding_mask = 1-audio_mask, mask=not self.train_config.freeze_encoder, layer=9)
-                    encoder_outs, audio_mel_post_mask = results["x"], results["padding_mask"]
+                if self.encoder.__class__.__name__.startswith('Wav2Vec2') or self.encoder.__class__.__name__.startswith('Wav2VecCtc'):
+                    results = self.encoder.extract_features(source = audio, padding_mask = 1-audio_mask)
+                elif self.encoder.__class__.__name__.startswith('HubertModel') or self.encoder.__class__.__name__.startswith('HubertCtc'):
+                    results = self.encoder(source = audio, padding_mask = 1-audio_mask, features_only=True)
                 else:
-                    results = self.encoder(source = audio, padding_mask = 1-audio_mask, mask=not self.train_config.freeze_encoder, features_only=True)
-                    if self.model_config.encoder_type == "pretrain":
-                        encoder_outs, audio_mel_post_mask = results["x"], results["padding_mask"]
-                    if self.model_config.encoder_type == "finetune":
-                        encoder_outs, audio_mel_post_mask = results["encoder_out"], results["padding_mask"]
-                        encoder_outs = encoder_outs.transpose(0, 1)
+                    raise ValueError(f"Unsupported encoder type: {self.encoder.__class__.__name__}")
+                if self.model_config.encoder_type == "pretrain":
+                    encoder_outs, audio_mel_post_mask = results["x"], results["padding_mask"]
+                elif self.model_config.encoder_type == "finetune":
+                    encoder_outs, audio_mel_post_mask = results["encoder_out"], results["padding_mask"]
+                    encoder_outs = encoder_outs.transpose(0, 1)
+                else:
+                    raise ValueError(f"Unsupported encoder type: {self.encoder.__class__.__name__}")
             if self.model_config.encoder_name == "av_hubert":
                 results = self.encoder(source={'video':visual, 'audio':audio}, padding_mask=visual_mask) # bs*seq*dim  
                 encoder_outs, audio_mel_post_mask = results["encoder_out"], results["padding_mask"]

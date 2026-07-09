@@ -1,0 +1,5 @@
+[default]
+entity = 15801620336-tsinghua-university
+project = SLAM-LLM-baseline
+base_url = https://api.wandb.ai
+

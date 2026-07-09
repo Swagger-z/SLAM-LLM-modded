@@ -1,0 +1,62 @@
+# local models and datasets, do not commit
+/models/
+
+# ignored project peripheral files
+.github/
+Dockerfile
+LICENSE
+README.md
+dev_requirements.txt
+docs/
+pyproject.toml
+requirements.txt
+tests/
+
+# keep examples, but ignore real dataset directories under asr_librispeech
+examples/asr_librispeech/datasets/*
+examples/asr_magicdata
+!examples/asr_librispeech/datasets/*.py
+!examples/asr_librispeech/datasets/*.md
+!examples/asr_librispeech/datasets/README*
+
+# checkpoints / outputs
+/checkpoints/
+/checkpoint*/
+/outputs/
+/output/
+/runs/
+/logs/
+/wandb/
+/tmp/
+/cache/
+
+# model weights
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.onnx
+
+# compressed / data files
+*.tar
+*.tar.gz
+*.zip
+*.rar
+*.jsonl
+*.wav
+*.flac
+*.mp3
+*.ark
+*.scp
+*.tsv
+*.csv
+
+# python cache
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# score toolkit, do not commit
+/score/

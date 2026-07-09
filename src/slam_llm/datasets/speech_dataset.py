@@ -88,6 +88,24 @@ class SpeechDatasetJsonl(torch.utils.data.Dataset):
         # else:
         #     self.data_list = self.data_list[80:100]
 
+    def mask_future_input(self, audio, sample_rate=16000):
+        if random.random() > 0.5:
+            return audio
+        
+        duration = len(audio) / sample_rate
+        # mask_start = duration - random.uniform(0, self.max_mask_duration)
+        mask_start = max(0, duration - random.uniform(0, min(duration, 0.5)))
+        # print(f"mask_start: {mask_start}, duration: {duration}", flush=True)
+        mask_start_sample = int(mask_start * sample_rate)
+        
+        if isinstance(audio, np.ndarray):
+            audio[mask_start_sample:] = 0
+        elif isinstance(audio, torch.Tensor):
+            audio[mask_start_sample:] = 0
+        
+        return audio
+
+
     def get_source_len(self, data_dict):
         return data_dict["source_len"]
 
@@ -105,19 +123,30 @@ class SpeechDatasetJsonl(torch.utils.data.Dataset):
 
         # add textgrid for predictive ASR
         textgrid_path = data_dict.get("textgrid", None)
-        eou, word_intervals = parse_textgrid(textgrid_path)
-        mask_duration = random.randint(0, 500) # random select mask duration from 0 to 500ms
-        
+        mask_words = data_dict.get("mask_words", [])
+        mask_intervals = [(word, start_time, end_time) for word, start_time, end_time in mask_words]
+        # print(mask_intervals, flush=True)
+
         def load_audio(audio_path):
             audio_raw = whisper.load_audio(audio_path)
             audio_mel = None
 
-            if mask_duration > 0:
-                mask_samples = max(int((eou - mask_duration / 1000) * 16000), 0)
-                # print("Audio samples before masking:", audio_raw[-10:], flush=True)  # 打印最后 10 个音频样本
-                audio_raw[mask_samples:] = 0
-                # print(f"Masking from sample {mask_samples} (corresponding to {mask_duration} ms) from the audio.", flush=True)
-                # print("Audio samples after masking:", audio_raw[-10:], flush=True)  # 打印最后 10 个音频样本
+            # if mask_intervals:
+            #     for word, start_time, end_time in mask_intervals:
+            #         start_sample = int(start_time * 16000)
+            #         end_sample = int(end_time * 16000)
+            #         audio_raw[start_sample:end_sample] = 0
+
+            # elif textgrid_path is not None:  
+            #     # 如果mask_words为空,50%概率随机掩蔽音频尾部一段
+            #     if random.random() < 0.5:
+            #         eou, word_intervals = parse_textgrid(textgrid_path)
+            #         mask_duration = random.randint(0, 500) # 随机选择0到500ms的掩蔽时长
+            #         mask_samples = max(int((eou - mask_duration / 1000) * 16000), 0)
+            #         audio_raw[mask_samples:] = 0
+
+            # else:
+            #     audio_raw = self.mask_future_input(audio_raw)
 
             if self.input_type == "raw":
                 audio_raw = torch.from_numpy(audio_raw)

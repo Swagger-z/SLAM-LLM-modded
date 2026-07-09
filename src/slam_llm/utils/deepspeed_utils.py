@@ -211,6 +211,15 @@ def train(
                                 },
                                 step=(epoch * total_length + step),
                             )
+                    elif train_config.enable_deepspeed:
+                        if rank == 0:
+                            wandb.log(
+                                {
+                                    "train_inner/train_inner_loss": loss,
+                                    "train_inner/train_inner_accuracy": acc,
+                                },
+                                step=(epoch * total_length + step),
+                            )
                     else:
                         wandb.log(
                             {
@@ -331,6 +340,15 @@ def train(
 
         if log_config.use_wandb:
             if train_config.enable_fsdp or train_config.enable_ddp:
+                if rank == 0:
+                    wandb.log(
+                        {
+                            "train/train_perplexity": train_perplexity,
+                            "train/train_epoch_loss": train_epoch_loss,
+                            "train/train_epoch_acc": train_epoch_acc,
+                        }
+                    )
+            elif train_config.enable_deepspeed:
                 if rank == 0:
                     wandb.log(
                         {

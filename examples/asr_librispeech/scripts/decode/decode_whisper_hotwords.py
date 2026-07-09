@@ -1,0 +1,277 @@
+import sys, os, shutil
+from pathlib import Path
+import regex as re
+from loguru import logger
+from tqdm import tqdm
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import defaultdict, Counter
+from functools import partial
+from itertools import chain, product, combinations, permutations, islice
+from typing import Optional, List, Mapping, Callable, Any, Union
+import json, yaml, pickle
+import torch
+import typer
+import torch.nn as nn
+import torch.nn.functional as F
+from einops import rearrange, repeat, reduce, einsum
+import whisper, types
+from transformers import AutoModelForCausalLM, AutoTokenizer
+# from cs_logits_processor import CodeSwitchGenerationLogitsProcessor
+import multiprocessing as mtp
+import random
+
+sys.path.append('/data/zhengjie/research/SLAM-LLM/src')
+sys.path.append('/data/zhengjie/research/SLAM-LLM/examples/asr_librispeech/local')
+os.environ['PYTHONPATH'] = '/data/zhengjie/research/SLAM-LLM/src:' + '/data/zhengjie/research/SLAM-LLM/examples/asr_librispeech/local' + os.environ.get('PYTHONPATH', '')
+
+
+logits_processors = []
+
+"""
+    usage:
+        CUDA_VISIBLE_DEVICES=0,1,2,3 python decode.py 
+            /data/zhengjie/datasets/asr-research-data/MagicData-RAMC-segs/trans/test_abs_context.jsonl 
+            2 
+            /data/zhengjie/research/SLAM-LLM/models/Qwen2.5-7b-magicdata-linear-steplrwarmupkeep1e-4-whisperlarge-wi-context-20241009/asr_epoch_2_step_2672 
+            /data/zhengjie/research/SLAM-LLM/models/Qwen2.5-7b-magicdata-linear-steplrwarmupkeep1e-4-whisperlarge-wi-context-20241009/asr_epoch_2_step_2672/decode_testset_beam4_pred_qwen_pred
+"""
+
+def extract_gt_hotwords(target, hotwords_list):
+    gt_hotwords = []
+    for hotword in hotwords_list:
+        # print(f"hotword: {hotword}", flush=True)
+        # print(f"target: {target}", flush=True)
+        if hotword in target:
+            gt_hotwords.append(hotword)
+    gt_hotwords = " ".join(gt_hotwords)
+    return gt_hotwords
+
+
+def load_speech_encoder(encoder_path, device):
+    def extract_variable_length_features(self, x: torch.Tensor):
+        """
+        x : torch.Tensor, shape = (batch_size, n_mels, n_ctx)
+            the mel spectrogram of the audio
+        """
+        x = F.gelu(self.conv1(x))
+        x = F.gelu(self.conv2(x))
+        x = x.permute(0, 2, 1)
+
+        # assert x.shape[1:] == self.positional_embedding.shape, "incorrect audio shape"
+        # x = (x + self.positional_embedding).to(x.dtype)
+        x = (x + self.positional_embedding[: x.shape[1]]).to(x.dtype)
+
+        for block in self.blocks:
+            x = block(x)
+
+        x = self.ln_post(x)
+        return x
+    
+    encoder = whisper.load_model(name=encoder_path, device=device).encoder
+    encoder.extract_variable_length_features = types.MethodType(extract_variable_length_features, encoder)
+    return encoder
+
+from slam_llm.models.projector import EncoderProjectorConcat
+from omegaconf import OmegaConf
+def load_projector(config_path, model_path, device):
+    model_config = OmegaConf.load(config_path).model_config
+    encoder_projector = EncoderProjectorConcat(model_config)
+    # encoder_projector.load_state_dict({k.replace('encoder_projector.', ''): v for k, v in torch.load(model_path, map_location='cpu').items()})
+    # deepspeed保存的pt多了一部分
+    # 加载模型状态
+    state_dict = torch.load(model_path, map_location='cpu')
+    
+    # 创建一个新的状态字典，忽略 'encoder.positional_embedding' 键
+    filtered_state_dict = {
+        k.replace('encoder_projector.', ''): v 
+        for k, v in state_dict.items() 
+        if not k.startswith('encoder.positional_embedding')
+    }
+    
+    # 加载过滤后的状态字典
+    encoder_projector.load_state_dict(filtered_state_dict)
+    encoder_projector.to(device=device)
+    return encoder_projector
+
+
+def load_llm(llm_path, device_map):
+    llm_model = AutoModelForCausalLM.from_pretrained(llm_path, device_map=device_map)
+    tokenizer = AutoTokenizer.from_pretrained(llm_path)
+    return llm_model, tokenizer
+
+
+
+@torch.no_grad()
+def extract_encoder_feature(wav_path, encoder):
+
+    device = next(iter(encoder.parameters())).device
+
+    audio_raw = whisper.load_audio(wav_path)
+    audio_raw = whisper.pad_or_trim(audio_raw)
+
+    mel_size = 128 # 80 for large v1 and v2, 128 for large v3
+    audio_mel = (
+        whisper.log_mel_spectrogram(audio_raw, n_mels=mel_size)
+        .permute(1, 0)[None, :, :]
+        .to(device)
+    )
+
+    encoder_outs = encoder.extract_variable_length_features(
+        audio_mel.permute(0, 2, 1)
+    )
+    return encoder_outs
+
+@torch.no_grad()
+def extract_speech_embeds(wav_path, encoder, projector):
+
+    encoder_outs = extract_encoder_feature(wav_path, encoder)
+    speech_embeds = projector(encoder_outs)
+    return speech_embeds
+
+@torch.no_grad()
+def extract_text_embeds(text, tokenizer, llm_model):
+    device = next(iter(llm_model.parameters())).device
+    return llm_model.model.embed_tokens(tokenizer(text, return_tensors='pt').input_ids.to(device=device))
+
+
+from transformers.generation.stopping_criteria import StoppingCriteria
+class StopOnTokens(StoppingCriteria):
+    def __init__(self, stop_token_ids):
+        self.stop_token_ids = set(stop_token_ids)
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
+        # import pdb; pdb.set_trace()
+        # import pdb; pdb.set_trace()
+        ret = [(len(set(input_ids[i].tolist()) & self.stop_token_ids) > 0) for i in range(input_ids.size(0))]
+        ret = torch.BoolTensor(ret).to(device=input_ids.device, dtype=torch.bool)
+        return ret
+
+
+def decode(uttid, wav_path, hotwords, target, **kwargs):
+
+    global llm_model, tokenizer, encoder, projector
+    device = next(iter(llm_model.parameters())).device
+    sys_prompt = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+    
+    # pre_prompt = "<|im_start|>user\nTranscribe the following audio into text.\n"
+    # pre_prompt = "<|im_start|>user\nPlease transcribe the following audio into text.\n"
+
+    gt_hotwords = extract_gt_hotwords(target, hotwords)
+    pre_prompt = f"<|im_start|>user\nTranscribe speech to text. Some hotwords might help. The hotwords are {gt_hotwords}.\n"
+    print(f"pre_prompt: {pre_prompt}", flush=True)
+
+    post_prompt = "<|im_end|>\n<|im_start|>assistant\n"
+    print(f"pre_prompt: {pre_prompt}", flush=True)
+    sys_embeds = llm_model.model.embed_tokens(tokenizer(sys_prompt, return_tensors='pt').input_ids.to(device=device))
+    pre_embeds = llm_model.model.embed_tokens(tokenizer(pre_prompt, return_tensors='pt').input_ids.to(device=device))
+    post_embeds = llm_model.model.embed_tokens(tokenizer(post_prompt, return_tensors='pt').input_ids.to(device=device))
+    eos_embeds = llm_model.model.embed_tokens(tokenizer('<|im_end|>\n', return_tensors='pt').input_ids.to(device=device))
+
+    speech_embeds = extract_speech_embeds(wav_path, encoder, projector)
+    input_embeds = torch.cat([sys_embeds, pre_embeds, speech_embeds, post_embeds], dim=1)
+    attention_masks = torch.ones(*input_embeds.shape[:2], dtype=torch.long, device=device)
+    
+    try:
+        with torch.no_grad():
+            model_outputs = llm_model.generate(
+                inputs_embeds=input_embeds,
+                stopping_criteria=[StopOnTokens(stop_token_ids=[151643,151645])],
+                attention_mask=attention_masks,
+                repetition_penalty=10.0,
+                max_new_tokens=256, 
+                min_length=1,
+                num_beams=4,
+                top_p=1.0,
+                do_sample=False,
+                temperature=0.1,
+                pad_token_id=151643,
+                eos_token_id=151645,
+                # logits_processor=logits_processors,
+                **kwargs
+            )
+        ret = tokenizer.batch_decode(model_outputs)
+        print(f"ret: {ret}", flush=True)
+    except Exception as e:
+        logger.warning(f"Error in decoding {uttid}: {e}")
+        ret = ['<|im_end|>']
+    return uttid, ret
+
+
+def init(ckpt_path, num_devices):
+    _rank = mtp.current_process()._identity[0] - 1
+    device = torch.device(f"cuda:{_rank % num_devices}")
+    torch.set_default_device(device)
+
+    global encoder, projector, llm_model, tokenizer, logits_processors
+
+    ckpt_path = Path(ckpt_path)
+    config_path = ckpt_path.parent / '.hydra' / 'config.yaml'
+    with config_path.open() as f:
+        config = yaml.safe_load(f)
+    llm_path = Path(config['model_config']['llm_path'])
+    model_path = ckpt_path / 'pytorch_model.bin'
+    encoder_path = Path(config['model_config']['encoder_path'])
+
+
+    logger.info(f"Loading projector ...")
+    projector = load_projector(config_path, model_path, device)
+    logger.info(f"Loading speech encoder ...")
+    encoder = load_speech_encoder(encoder_path, device)
+    logger.info(f"Loading LLM ...")
+    llm_model, tokenizer = load_llm(llm_path, device)
+    
+
+    # logger.info(f"Loading logits processors ...")
+    # logits_processors.append(CodeSwitchGenerationLogitsProcessor(
+    #     tokenizer, 
+    #     stop_words_ids=[[tokenizer.eos_token_id]],
+    #     total_num_tokens=llm_model.lm_head.out_features,
+    #     alpha=0.15
+    # ))
+
+    logger.info(f"Process {_rank} on {device=} initialized.")
+
+
+
+def main(
+    manifest_path: Path,
+    num_workers_per_device: int,
+    ckpt_path: Path,
+    output_path: Path,
+    hotwords_list_path: Path,
+):
+    
+    manifest = []
+    for line in manifest_path.read_text().splitlines():
+        manifest.append(json.loads(line))
+
+    logger.info(f"Loaded {len(manifest)} samples from {manifest_path}")
+    num_devices = torch.cuda.device_count()
+    num_processes = num_devices * num_workers_per_device
+    
+    pool = ProcessPoolExecutor(
+        max_workers=num_processes,
+        initializer=init,
+        initargs=(ckpt_path.as_posix(), num_devices)
+    )
+
+    hotwords_list = hotwords_list_path.read_text().splitlines()
+    # print(f"hotwords_list: {hotwords_list}", flush=True)
+
+    futures = []
+    for sample in manifest:
+        futures.append(pool.submit(decode, sample['key'], sample['source'],hotwords=hotwords_list, target=sample['target']))
+
+    with output_path.open('w') as f:
+        for future in tqdm(as_completed(futures), total=len(futures)):
+            uttid, ret = future.result()
+            ret = ret[0][:-10]
+            f.write(f"{uttid}\t{ret}\n")
+            f.flush()
+    
+
+    pool.shutdown()
+
+
+if __name__ == '__main__':
+    typer.run(main)
