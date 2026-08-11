@@ -1,6 +1,8 @@
 import torch
 import os
 import logging
+from collections.abc import Mapping
+
 from slam_llm.models.slam_model import (
     slam_model,
     setup_tokenizer,
@@ -11,6 +13,68 @@ from slam_llm.models.slam_model import (
 from slam_llm.utils.train_utils import print_model_size
 
 logger = logging.getLogger(__name__)
+
+
+def _projector_state_dict(checkpoint):
+    """Extract encoder-projector weights from old full-model checkpoints."""
+    if not isinstance(checkpoint, Mapping):
+        raise TypeError(
+            "projector_from_pretrain must contain a state-dict-like mapping"
+        )
+
+    # Some training wrappers place the actual state dict under one of these keys.
+    for container_key in ("state_dict", "model", "module"):
+        nested = checkpoint.get(container_key)
+        if isinstance(nested, Mapping):
+            checkpoint = nested
+            break
+
+    marker = "encoder_projector."
+    projector_weights = {}
+    for key, value in checkpoint.items():
+        if not isinstance(key, str):
+            continue
+        marker_index = key.find(marker)
+        if marker_index >= 0:
+            projector_weights[key[marker_index + len(marker):]] = value
+
+    if not projector_weights:
+        raise ValueError(
+            "No encoder_projector.* weights were found in projector_from_pretrain"
+        )
+    return projector_weights
+
+
+def _load_projector_from_pretrain(encoder_projector, model_config):
+    projector_path = getattr(model_config, "projector_from_pretrain", None)
+    if not projector_path:
+        return False
+    if encoder_projector is None:
+        raise ValueError(
+            "projector_from_pretrain requires model_config.encoder_projector"
+        )
+
+    # Old staged Pinyin recipes reused only the acoustic projector. Keeping this
+    # local avoids changing checkpoint behavior for every SLAM-LLM example.
+    checkpoint = torch.load(projector_path, map_location="cpu")
+    projector_weights = _projector_state_dict(checkpoint)
+    strict = bool(getattr(model_config, "projector_from_pretrain_strict", True))
+    incompatible = encoder_projector.load_state_dict(
+        projector_weights, strict=strict
+    )
+    logger.info(
+        "loaded %d encoder-projector tensors from %s",
+        len(projector_weights),
+        projector_path,
+    )
+    if not strict and (incompatible.missing_keys or incompatible.unexpected_keys):
+        logger.warning(
+            "non-strict projector load: missing=%s unexpected=%s",
+            incompatible.missing_keys,
+            incompatible.unexpected_keys,
+        )
+    return True
+
 
 def model_factory(train_config, model_config, **kwargs):
     # return necessary components for training
@@ -24,6 +88,9 @@ def model_factory(train_config, model_config, **kwargs):
     # projector
     encoder_projector = setup_encoder_projector(
         train_config, model_config, **kwargs
+    )
+    projector_loaded = _load_projector_from_pretrain(
+        encoder_projector, model_config
     )
     model = slam_model_asr(
         encoder,
@@ -39,10 +106,14 @@ def model_factory(train_config, model_config, **kwargs):
         "ckpt_path", None
     )  # FIX(MZY): load model ckpt(mainly projector, related to model_checkpointing/checkpoint_handler.py: save_model_checkpoint_peft)
     if ckpt_path is not None:
+        if projector_loaded:
+            logger.warning(
+                "ckpt_path is loaded after projector_from_pretrain and may "
+                "replace its encoder-projector weights"
+            )
         logger.info("loading other parts from: {}".format(ckpt_path))
         ckpt_dict = torch.load(ckpt_path, map_location="cpu")
         model.load_state_dict(ckpt_dict, strict=False)
-        
 
     print_model_size(
         model,
@@ -57,6 +128,8 @@ def model_factory(train_config, model_config, **kwargs):
 
 
 class slam_model_asr(slam_model):
+    """AISpeech model; Pinyin supervision stays in dataset token targets."""
+
     def __init__(
         self,
         encoder,

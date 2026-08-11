@@ -26,6 +26,11 @@ class ModelConfig:
     encoder_type: str = field(default="finetune", metadata={
         "help": "whether model is only pretrained or finetuned, used for models such as hubert"
     })
+    # Optional compatibility path for staged Pinyin-ASR experiments. This loads
+    # encoder_projector.* tensors only; the existing top-level ckpt_path still
+    # handles normal full/partial model resume behavior.
+    projector_from_pretrain: Optional[str] = None
+    projector_from_pretrain_strict: bool = True
 
 
 @dataclass
@@ -119,6 +124,37 @@ class DataConfig:
     normalize: Optional[bool] = field(default=False, metadata={
         "help": "whether input is normalized, used for models such as wavlm"
     })
+    # Optional fields for examples/aispeech_asr/datasets/pinyin_asr_dataset.py.
+    # Existing aispeech_asr runs are unchanged unless dataset_config.file is
+    # overridden to the Pinyin dataset module.
+    train_jsonl_path: Optional[str] = None
+    val_jsonl_path: Optional[str] = None
+    test_jsonl_path: Optional[str] = None
+    audio_field: str = "audio_path"
+    text_field: str = "text"
+    utt_id_field: str = "utt_id"
+    lang_field: str = "lang"
+    duration_field: str = "duration"
+    hotwords_field: str = "hotwords"
+    pinyin_field: str = "pinyin"
+    baseline_hyp_field: str = "baseline_hyp"
+    pinyin_prompt_mode: str = "auto"  # auto | hint | predict
+    pinyin_target_format: str = "text"  # text | pinyin_text | txt_token | pinyin_only
+    enable_pinyin_fuzz: bool = False
+    pinyin_confusion_prob: float = 0.3
+    pinyin_delete_prob: float = 0.15
+    pinyin_insert_prob: float = 0.15
+    pinyin_hint_prompt: str = "Please transcribe the following audio into text. The Pinyin hint is: {pinyin}."
+    pinyin_predict_prompt: str = "Please transcribe the following audio into Pinyin and text."
+    hotword_prompt: str = "Please transcribe the following audio into text. Hotwords may include: {hotwords}."
+    baseline_prompt: str = "Please transcribe the following audio into text. A baseline hypothesis is: {baseline_hyp}."
+    max_duration: Optional[float] = None
+    min_duration: Optional[float] = None
+    max_text_length: Optional[int] = None
+    text_length_unit: str = "char"  # char | word
+    max_prompt_length: Optional[int] = None
+    skip_missing_audio: bool = True
+    log_skip_counters: bool = True
 
 @dataclass
 class FSDPConfig:
